@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: read
+
 env:
   IMAGE: burbun/portal-api
 
@@ -56,6 +57,36 @@ jobs:
           docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
             aquasec/trivy:0.69.3 image --severity HIGH,CRITICAL --no-progress \
             --exit-code 0 $IMAGE:${{ github.sha }}
+
+      - name: Create a kind cluster
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: ci
+
+      - name: Deploy to Kubernetes
+        run: |
+          kind load docker-image $IMAGE:${{ github.sha }} --name ci
+          sed -i "s|$IMAGE:latest|$IMAGE:${{ github.sha }}|" k8s/deployment.yaml
+          kubectl apply -f k8s/
+          kubectl rollout status deployment/portal-api --timeout=120s
+          kubectl get pods,svc
+
+      - name: Smoke test and DAST with OWASP ZAP
+        run: |
+          kubectl port-forward svc/portal-api 8000:80 > /dev/null 2>&1 &
+          sleep 5
+          curl -sf http://localhost:8000/health
+          chmod -R a+w "$PWD"
+          docker run --rm --network host -v "$PWD":/zap/wrk/:rw \
+            ghcr.io/zaproxy/zaproxy:stable zap-api-scan.py \
+            -t http://localhost:8000/openapi.json -f openapi -r zap-report.html -I
+
+      - name: Keep the DAST report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dast-zap-report
+          path: zap-report.html
 
       - name: Push the image to Docker Hub (main branch only)
         if: github.ref == 'refs/heads/main' && github.event_name == 'push'
