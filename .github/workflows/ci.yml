@@ -1,0 +1,68 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+env:
+  IMAGE: burbun/portal-api
+
+jobs:
+  test-and-sast:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Lint
+        run: ruff check .
+
+      - name: Unit tests
+        run: pytest --cov=app --cov-report=term-missing --cov-fail-under=80
+
+      - name: SAST with Bandit (fails on medium or higher findings)
+        run: bandit -r app -ll -f json -o bandit-report.json
+
+      - name: Keep the SAST report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sast-bandit-report
+          path: bandit-report.json
+
+  build-deploy-dast:
+    needs: test-and-sast
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the Docker image
+        run: docker build -t $IMAGE:${{ github.sha }} -t $IMAGE:latest .
+
+      - name: Scan the image with Trivy (report only)
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            aquasec/trivy:0.69.3 image --severity HIGH,CRITICAL --no-progress \
+            --exit-code 0 $IMAGE:${{ github.sha }}
+
+      - name: Push the image to Docker Hub (main branch only)
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          echo "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin
+          docker push $IMAGE:${{ github.sha }}
+          docker push $IMAGE:latest
